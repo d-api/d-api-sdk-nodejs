@@ -22,6 +22,9 @@ export class BrowserWebRtcMedia implements WebRtcMedia {
   }
 
   static async create(iceServers: IceServer[], microphone: MediaStream, speakerDeviceId?: string): Promise<BrowserWebRtcMedia> {
+    if (typeof RTCPeerConnection === 'undefined') {
+      throw new WebRtcSetupError('unsupported_runtime', 'this browser has no WebRTC');
+    }
     const pc = new RTCPeerConnection({ iceServers });
     const media = new BrowserWebRtcMedia(pc);
     await routeToSpeaker(media.speaker as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }, speakerDeviceId);

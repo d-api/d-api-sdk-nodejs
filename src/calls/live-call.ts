@@ -126,6 +126,10 @@ export class LiveCall extends Emitter<LiveCallEvents> {
   private readonly uplink: FrameAssembler;
   private readonly pending = new Map<SignalType, Pending>();
   private ended = false;
+  /** Over for this side (ended, closed here or socket gone): no new peer, retry or report past it. */
+  private finished = false;
+  /** The server was told at least once that the audio is on WebRTC. */
+  private webrtcConnected = false;
   private muted = false;
   private closedByUs = false;
   private droppedAt: number | null = null;
@@ -212,9 +216,7 @@ export class LiveCall extends Emitter<LiveCallEvents> {
   /** Close the media (ends the call too). */
   close(): void {
     this.closedByUs = true;
-    this.stopRetry();
-    this.teardownRtc();
-    this.closeDevice();
+    this.finish();
     this.ws?.close(1000, 'client_close');
   }
 
@@ -227,7 +229,9 @@ export class LiveCall extends Emitter<LiveCallEvents> {
         opened = true;
         this.ws = ws;
         this.droppedAt = null;
-        if (this.media === 'webrtc') this.sendControl({ type: 'media', transport: 'webrtc' });
+        // Either way: the server resumes the call on the transport it last heard
+        // of, and a fallback told only to the dying socket would leave it mute.
+        if (this.webrtcConnected) this.sendControl({ type: 'media', transport: this.media });
         resolve();
       });
       ws.addEventListener('message', (event: { data: unknown }) => this.onMessage(event.data));
@@ -276,9 +280,7 @@ export class LiveCall extends Emitter<LiveCallEvents> {
     this.emit('event', event);
     if (type === 'ended' || type === 'not_answered') {
       this.ended = true;
-      this.stopRetry();
-      this.teardownRtc();
-      this.closeDevice();
+      this.finish();
       this.emit('ended', event);
     }
   }
@@ -288,10 +290,7 @@ export class LiveCall extends Emitter<LiveCallEvents> {
     this.ws = null;
     const resumable = this.opts.resume && !this.ended && !this.closedByUs && !FINAL_CLOSE_CODES.has(code);
     if (resumable && (await this.reconnect())) return;
-    this.stopRetry();
-    this.teardownRtc();
-    this.closeDevice();
-    this.failPending(new Error('media socket closed'));
+    this.finish();
     this.emit('close', { code, reason });
   }
 
@@ -320,16 +319,21 @@ export class LiveCall extends Emitter<LiveCallEvents> {
         : await NodeWebRtcMedia.create(iceServers, (frame) => {
             if (this.media === 'webrtc') this.emit('audio', frame);
           });
+      if (this.finished) {
+        rtc.close();
+        return;
+      }
       this.rtc = rtc;
       const answer = await this.signal('webrtc.answer', { type: 'webrtc.offer', sdp: await rtc.createOffer() });
       await rtc.acceptAnswer(String(answer.sdp));
       await rtc.waitConnected(this.opts.webrtcConnectTimeoutMs);
-      if (this.ended || this.rtc !== rtc) return;
+      if (this.finished || this.rtc !== rtc) return;
 
       rtc.onDrop((why) => this.fallBack(why));
       this.retryDelay = RETRY_MIN_MS;
       this.fallbackReported = false;
       this.media = 'webrtc';
+      this.webrtcConnected = true;
       this.sendControl({ type: 'media', transport: 'webrtc' });
       this.startStats(rtc);
       this.emit('transport', { transport: 'webrtc' });
@@ -339,7 +343,7 @@ export class LiveCall extends Emitter<LiveCallEvents> {
   }
 
   private fallBack(reason: string, cause?: Error): void {
-    if (this.ended) return;
+    if (this.finished) return;
     const wasOnWebRtc = this.media === 'webrtc';
     this.teardownRtc();
     this.media = 'websocket';
@@ -361,7 +365,7 @@ export class LiveCall extends Emitter<LiveCallEvents> {
   private scheduleRetry(): void {
     clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => {
-      if (this.ended || this.closedByUs || this.media === 'webrtc') return;
+      if (this.finished || this.media === 'webrtc') return;
       void this.upgradeToWebRtc();
     }, this.retryDelay);
     this.retryDelay = Math.min(this.retryDelay * 2, RETRY_MAX_MS);
@@ -370,6 +374,15 @@ export class LiveCall extends Emitter<LiveCallEvents> {
   /** Device mode: the mic goes out only once the other side answered (as in the doc's flow). */
   private onMicFrame(frame: Int16Array): void {
     if (this.answered && !this.ended) this.sendFrame(frame);
+  }
+
+  /** Let go of the microphone, the peer and whatever was still waiting. */
+  private finish(): void {
+    this.finished = true;
+    this.stopRetry();
+    this.teardownRtc();
+    this.closeDevice();
+    this.failPending(new Error('call finished'));
   }
 
   private closeDevice(): void {

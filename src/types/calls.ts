@@ -82,6 +82,20 @@ export interface CallTransportChange {
   reason?: string;
 }
 
+/** How the call's audio travelled so far: read it when the call ends to measure adoption and fallbacks. */
+export interface CallTransportReport {
+  /** What the call set out to use: the `transport` option or its default. */
+  requested: CallMediaTransport;
+  /** Where the audio is, or was when the call ended. */
+  transport: CallMediaTransport;
+  /** The audio went over WebRTC at some point. */
+  webrtcConnected: boolean;
+  /** Times WebRTC could not be used or dropped, leaving the audio on the WebSocket. */
+  fallbacks: number;
+  /** Why, the last time: the same values as the `transport` event's `reason`. */
+  fallbackReason?: string;
+}
+
 export interface CallRecording {
   url: string;
   files?: Record<string, string>;

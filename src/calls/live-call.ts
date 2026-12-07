@@ -4,6 +4,7 @@ import type {
   CallMediaTransport,
   CallRecording,
   CallTransportChange,
+  CallTransportReport,
 } from '../types/calls';
 import { Emitter } from './emitter';
 import { FRAME_SAMPLES, FrameAssembler, bytesToSamples, samplesToBytes, toSamples } from './pcm';
@@ -135,6 +136,8 @@ export class LiveCall extends Emitter<LiveCallEvents> {
   private statsTimer: ReturnType<typeof setInterval> | undefined;
   /** The caller was already told the call is on the WebSocket and why. */
   private fallbackReported = false;
+  private fallbacks = 0;
+  private fallbackReason: string | undefined;
   private readonly uplink: FrameAssembler;
   private readonly pending = new Map<SignalType, Pending>();
   private ended = false;
@@ -203,6 +206,17 @@ export class LiveCall extends Emitter<LiveCallEvents> {
     return this.media;
   }
 
+  /** How the audio travelled so far. Still there after the call ends. */
+  get transportReport(): CallTransportReport {
+    return {
+      requested: this.opts.transport,
+      transport: this.media,
+      webrtcConnected: this.webrtcConnected,
+      fallbacks: this.fallbacks,
+      ...(this.fallbackReason && { fallbackReason: this.fallbackReason }),
+    };
+  }
+
   /**
    * Send your audio: s16 PCM, 16 kHz, mono, as samples or raw little-endian
    * bytes, in chunks of any size. Feed it at real-time pace.
@@ -248,7 +262,10 @@ export class LiveCall extends Emitter<LiveCallEvents> {
         this.droppedAt = null;
         // Either way: the server resumes the call on the transport it last heard
         // of, and a fallback told only to the dying socket would leave it mute.
-        if (this.webrtcConnected) this.sendControl({ type: 'media', transport: this.media });
+        if (this.webrtcConnected) {
+          this.sendControl({ type: 'media', transport: this.media });
+          this.sendTransportReport();
+        }
         resolve();
       });
       ws.addEventListener('message', (event: { data: unknown }) => this.onMessage(event.data));
@@ -355,7 +372,7 @@ export class LiveCall extends Emitter<LiveCallEvents> {
       this.webrtcConnected = true;
       this.sendControl({ type: 'media', transport: 'webrtc' });
       this.startStats(rtc);
-      this.emit('transport', { transport: 'webrtc' });
+      this.announceTransport({ transport: 'webrtc' });
     } catch (err) {
       this.fallBack(err instanceof WebRtcSetupError ? err.reason : 'webrtc_error', err as Error);
     }
@@ -376,7 +393,9 @@ export class LiveCall extends Emitter<LiveCallEvents> {
     // A failed retry while already on the WebSocket changes nothing for the caller.
     if (wasOnWebRtc || !this.fallbackReported) {
       this.fallbackReported = true;
-      this.emit('transport', { transport: 'websocket', reason });
+      this.fallbacks++;
+      this.fallbackReason = reason;
+      this.announceTransport({ transport: 'websocket', reason });
     }
     if (!this.opts.fallback) {
       this.emit('error', cause ?? new Error(`WebRTC unavailable: ${reason}`));
@@ -384,6 +403,16 @@ export class LiveCall extends Emitter<LiveCallEvents> {
       return;
     }
     if (!PERMANENT_FAILURES.has(reason)) this.scheduleRetry();
+  }
+
+  private announceTransport(change: CallTransportChange): void {
+    this.sendTransportReport();
+    this.emit('transport', change);
+  }
+
+  /** Browser only. Cumulative, so the server keeps the latest. */
+  private sendTransportReport(): void {
+    if (this.device) this.sendControl({ type: 'transport.report', ...this.transportReport });
   }
 
   /** Try WebRTC again in the background; the call keeps flowing on the WebSocket meanwhile. */

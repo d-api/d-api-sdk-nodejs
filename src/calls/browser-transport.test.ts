@@ -385,3 +385,84 @@ describe('nothing left hanging', () => {
     expect(FakeDevice.opened[0].closed).toBe(true);
   });
 });
+
+describe('transport report', () => {
+  it('says the call went over WebRTC, to the page and to the server', async () => {
+    browserPeers(new FakePeer());
+    const { call } = await connect();
+    await flush();
+    const report = { requested: 'webrtc', transport: 'webrtc', webrtcConnected: true, fallbacks: 0 } as const;
+    expect(call.transportReport).toEqual(report);
+    expect(Server.last.sent('transport.report')).toEqual([{ type: 'transport.report', ...report }]);
+
+    Server.last.push({ type: 'ended' });
+    expect(call.transportReport).toEqual(report);
+  });
+
+  it('says why the call never left the WebSocket, counting the background retries once', async () => {
+    Server.webrtc = { type: 'webrtc.error', code: 'gateway_error' };
+    const { call } = await connect();
+    await flush();
+    jest.useFakeTimers();
+    const report = {
+      requested: 'webrtc',
+      transport: 'websocket',
+      webrtcConnected: false,
+      fallbacks: 1,
+      fallbackReason: 'gateway_error',
+    } as const;
+    expect(call.transportReport).toEqual(report);
+    jest.advanceTimersByTime(30000);
+    await flush();
+    expect(call.transportReport).toEqual(report);
+    expect(Server.last.sent('transport.report')).toEqual([{ type: 'transport.report', ...report }]);
+    call.close();
+  });
+
+  it('keeps the reason of a drop after WebRTC comes back', async () => {
+    const first = new FakePeer();
+    browserPeers(first, new FakePeer());
+    const { call, changes } = await connect();
+    await flush();
+    jest.useFakeTimers();
+    first.loseConnection('webrtc_failed');
+    expect(call.transportReport).toMatchObject({ transport: 'websocket', webrtcConnected: true, fallbacks: 1 });
+    jest.advanceTimersByTime(2000);
+    await flush();
+    expect(changes.map((c) => c.transport)).toEqual(['webrtc', 'websocket', 'webrtc']);
+    expect(call.transportReport).toEqual({
+      requested: 'webrtc',
+      transport: 'webrtc',
+      webrtcConnected: true,
+      fallbacks: 1,
+      fallbackReason: 'webrtc_failed',
+    });
+    call.close();
+  });
+
+  it('reaches the server after a reconnect when the fallback happened on a dying socket', async () => {
+    const peer = new FakePeer();
+    browserPeers(peer);
+    const { call } = await connect();
+    await flush();
+    jest.useFakeTimers();
+    const dying = Server.last;
+    dying.readyState = 2;
+    peer.loseConnection('webrtc_disconnected');
+    dying.close(1006);
+    jest.advanceTimersByTime(250);
+    await flush();
+    expect(Server.last.sent('transport.report')).toMatchObject([{ transport: 'websocket', fallbacks: 1 }]);
+    call.close();
+  });
+
+  it('sends nothing to the server on Node', async () => {
+    asNode();
+    spyOn(NodeWebRtcMedia, 'create').mockResolvedValue(new FakePeer() as unknown as NodeWebRtcMedia);
+    const { call } = await connect({ transport: 'webrtc' });
+    await flush();
+    expect(call.transportReport).toMatchObject({ requested: 'webrtc', transport: 'webrtc' });
+    expect(Server.last.sent('transport.report')).toEqual([]);
+    call.close();
+  });
+});

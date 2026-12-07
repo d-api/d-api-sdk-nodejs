@@ -3,7 +3,7 @@ import { BrowserDeviceAudio } from './browser-audio';
 import { LiveCall } from './live-call';
 import { FRAME_SAMPLES } from './pcm';
 import { BrowserWebRtcMedia } from './webrtc-browser';
-import type { WebRtcMedia } from './webrtc-node';
+import { NodeWebRtcMedia, WebRtcSetupError, type WebRtcMedia } from './webrtc-node';
 import type { CallMediaOptions, CallTransportChange } from '../types/calls';
 
 type Listener = (event: any) => void; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -137,6 +137,12 @@ function browserPeers(...peers: FakePeer[]) {
   );
 }
 
+function pendingPeer() {
+  let connected = () => {};
+  const peer = new FakePeer(new Promise<void>((resolve) => (connected = resolve)));
+  return { peer, connected: () => connected() };
+}
+
 async function connect(options: CallMediaOptions = {}) {
   const call = await LiveCall.connect('C1', WS_URL, { WebSocket: Server, ...options });
   const changes: CallTransportChange[] = [];
@@ -158,6 +164,138 @@ afterEach(() => {
   asNode();
   jest.useRealTimers();
   jest.restoreAllMocks();
+});
+
+describe('default transport', () => {
+  it('is WebRTC in the browser', async () => {
+    browserPeers(new FakePeer());
+    const { call, changes } = await connect();
+    await flush();
+    expect(call.transport).toBe('webrtc');
+    expect(changes).toEqual([{ transport: 'webrtc' }]);
+    expect(Server.last.sent('media')).toEqual([{ type: 'media', transport: 'webrtc' }]);
+  });
+
+  it('is still the WebSocket on Node', async () => {
+    asNode();
+    const create = spyOn(NodeWebRtcMedia, 'create');
+    const { call, changes } = await connect();
+    await flush();
+    expect(call.transport).toBe('websocket');
+    expect(Server.last.controls).toEqual([]);
+    expect(changes).toEqual([]);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('is still the WebSocket in the browser when the page handles the PCM itself', async () => {
+    const { call, changes } = await connect({ audio: 'pcm' });
+    await flush();
+    expect(call.transport).toBe('websocket');
+    expect(Server.last.controls).toEqual([]);
+    expect(changes).toEqual([]);
+  });
+
+  it('gives way to an explicit transport: websocket', async () => {
+    const create = browserPeers(new FakePeer());
+    const { call } = await connect({ transport: 'websocket' });
+    await flush();
+    expect(call.transport).toBe('websocket');
+    expect(Server.last.controls).toEqual([]);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  // The browser hands out no PCM on WebRTC, so a page that already listens to it would go deaf on upgrade.
+  it('stays on the WebSocket when the page listens to the audio', async () => {
+    const create = browserPeers(new FakePeer());
+    Server.webrtc = { type: 'ignored' };
+    const { call, changes } = await connect();
+    let heard = 0;
+    call.on('audio', () => heard++);
+    Server.last.push({ type: 'webrtc.config', iceServers: [] });
+    await flush();
+    Server.last.pushAudio();
+    expect(heard).toBe(1);
+    expect(create).not.toHaveBeenCalled();
+    expect(changes).toEqual([{ transport: 'websocket', reason: 'audio_listener' }]);
+  });
+
+  it('stays on the WebSocket when the page starts listening while WebRTC connects', async () => {
+    const { peer, connected } = pendingPeer();
+    browserPeers(peer);
+    const { call, changes } = await connect();
+    await flush();
+    call.on('audio', () => undefined);
+    connected();
+    await flush();
+    expect(call.transport).toBe('websocket');
+    expect(peer.closed).toBe(1);
+    expect(changes).toEqual([{ transport: 'websocket', reason: 'audio_listener' }]);
+  });
+
+  it('follows an explicit transport: webrtc even when the page listens to the audio', async () => {
+    browserPeers(new FakePeer());
+    const { call } = await connect({ transport: 'webrtc' });
+    call.on('audio', () => undefined);
+    await flush();
+    expect(call.transport).toBe('webrtc');
+  });
+});
+
+describe('fallback of the default', () => {
+  const FAILURES: Array<[string, () => void]> = [
+    ['unavailable', () => (Server.webrtc = { type: 'webrtc.error', code: 'unavailable' })],
+    ['ice_timeout', () => void browserPeers(new FakePeer(Promise.reject(new WebRtcSetupError('ice_timeout', 'no route'))))],
+    ['unsupported_runtime', () => undefined], // this "browser" has no RTCPeerConnection
+  ];
+
+  it.each(FAILURES)('keeps the same call on the WebSocket (%s)', async (reason, fail) => {
+    fail();
+    const { call, changes } = await connect();
+    await flush();
+    expect(changes).toEqual([{ transport: 'websocket', reason }]);
+
+    const [mic] = FakeDevice.opened;
+    Server.last.push({ type: 'accepted' });
+    mic.speak(new Int16Array(FRAME_SAMPLES));
+    Server.last.pushAudio();
+    expect(Server.last.frames).toBe(1);
+    expect(mic.played).toBe(1);
+    expect(Server.sockets).toHaveLength(1); // no second call
+    expect(FakeDevice.opened).toHaveLength(1); // no second microphone
+    call.close();
+  });
+
+  // Never asked for WebRTC, so WebRTC must not be what ends the call.
+  it('does not fail the call over a fallback: false meant for an explicit webrtc', async () => {
+    Server.webrtc = { type: 'webrtc.error', code: 'unavailable' };
+    const { call, changes } = await connect({ fallback: false });
+    await flush();
+    expect(changes).toEqual([{ transport: 'websocket', reason: 'unavailable' }]);
+    expect(Server.last.readyState).toBe(1);
+    call.close();
+  });
+
+  it('moves the microphone back to the same socket when WebRTC drops mid-call', async () => {
+    const peer = new FakePeer();
+    browserPeers(peer);
+    const { call, changes } = await connect();
+    await flush();
+    Server.last.push({ type: 'accepted' });
+    const [mic] = FakeDevice.opened;
+    mic.speak(new Int16Array(FRAME_SAMPLES));
+    expect(Server.last.frames).toBe(0); // the WebRTC track carries it
+
+    peer.loseConnection('webrtc_disconnected');
+    mic.speak(new Int16Array(FRAME_SAMPLES));
+    expect(peer.closed).toBe(1);
+    expect(Server.last.frames).toBe(1);
+    expect(mic.closed).toBe(false);
+    expect(Server.last.sent('media').map((m) => m.transport)).toEqual(['webrtc', 'websocket']);
+    expect(changes[1]).toEqual({ transport: 'websocket', reason: 'webrtc_disconnected' });
+    expect(Server.sockets).toHaveLength(1);
+    expect(Server.last.sent('hangup')).toEqual([]);
+    call.close();
+  });
 });
 
 describe('asking for WebRTC in the browser', () => {
@@ -195,12 +333,6 @@ describe('asking for WebRTC in the browser', () => {
 });
 
 describe('nothing left hanging', () => {
-  function pendingPeer() {
-    let connected = () => {};
-    const peer = new FakePeer(new Promise<void>((resolve) => (connected = resolve)));
-    return { peer, connected: () => connected() };
-  }
-
   it.each([
     ['the call ends', () => Server.last.push({ type: 'ended' })],
     ['the socket closes for good', () => Server.last.close(1008)],

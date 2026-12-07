@@ -36,7 +36,13 @@ const SIGNAL_TIMEOUT_MS = 15000;
 const RETRY_MIN_MS = 2000;
 const RETRY_MAX_MS = 30000;
 // Reasons that won't change during the call: retrying would only repeat them.
-const PERMANENT_FAILURES = new Set(['unavailable', 'missing_dependency', 'unsupported_runtime', 'invalid_offer']);
+const PERMANENT_FAILURES = new Set([
+  'unavailable',
+  'missing_dependency',
+  'unsupported_runtime',
+  'invalid_offer',
+  'audio_listener',
+]);
 // Under the server's 20 s grace for a dropped socket.
 const RECONNECT_BUDGET_MS = 18000;
 const RECONNECT_MAX_DELAY_MS = 2000;
@@ -56,6 +62,11 @@ interface Pending {
 
 function isBrowser(): boolean {
   return !isNode() && typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia);
+}
+
+/** In the browser WebRTC only carries the device's audio, not PCM; on Node it needs an extra package. */
+function defaultTransport(audio: 'device' | 'pcm'): CallMediaTransport {
+  return audio === 'device' && isBrowser() ? 'webrtc' : 'websocket';
 }
 
 function withQuery(url: string, key: string, value: string): string {
@@ -108,8 +119,9 @@ function abandonCall(wsUrl: string, WebSocketImpl: WsCtor): Promise<void> {
 /**
  * A WhatsApp call's real-time audio. The WebSocket always carries the control
  * (events, mute, hangup). The audio rides it too, unless `transport: 'webrtc'`
- * moves it to a WebRTC peer, with the WebSocket as the fallback. The API is the
- * same either way: `on('audio')` to listen, `sendAudio()` to speak.
+ * (the browser's default) moves it to a WebRTC peer, with the WebSocket as the
+ * fallback. On Node the API is the same either way: `on('audio')` to listen,
+ * `sendAudio()` to speak.
  */
 export class LiveCall extends Emitter<LiveCallEvents> {
   private ws: WsLike | null = null;
@@ -133,6 +145,8 @@ export class LiveCall extends Emitter<LiveCallEvents> {
   private muted = false;
   private closedByUs = false;
   private droppedAt: number | null = null;
+  /** The caller did not choose a transport. */
+  private readonly transportByDefault: boolean;
   private readonly opts: Required<Pick<CallMediaOptions, 'transport' | 'fallback' | 'webrtcConnectTimeoutMs' | 'resume' | 'audio'>>;
 
   private constructor(
@@ -142,12 +156,15 @@ export class LiveCall extends Emitter<LiveCallEvents> {
     options: CallMediaOptions
   ) {
     super();
+    const audio = options.audio ?? (isBrowser() ? 'device' : 'pcm');
+    this.transportByDefault = options.transport === undefined;
     this.opts = {
-      transport: options.transport ?? 'websocket',
-      fallback: options.fallback ?? true,
+      transport: options.transport ?? defaultTransport(audio),
+      // Who did not ask for WebRTC must not lose the call over it.
+      fallback: this.transportByDefault || (options.fallback ?? true),
       webrtcConnectTimeoutMs: options.webrtcConnectTimeoutMs ?? 20000,
       resume: options.resume ?? true,
-      audio: options.audio ?? (isBrowser() ? 'device' : 'pcm'),
+      audio,
     };
     this.uplink = new FrameAssembler((frame) => this.sendFrame(frame));
   }
@@ -313,6 +330,7 @@ export class LiveCall extends Emitter<LiveCallEvents> {
   private async upgradeToWebRtc(): Promise<void> {
     try {
       const config = await this.signal('webrtc.config', { type: 'webrtc.config' });
+      this.assertNobodyNeedsPcm();
       const iceServers = (config.iceServers as IceServer[]) ?? [];
       const rtc: WebRtcMedia = this.device
         ? await BrowserWebRtcMedia.create(iceServers, this.device.microphone, this.device.speakerDeviceId)
@@ -328,6 +346,7 @@ export class LiveCall extends Emitter<LiveCallEvents> {
       await rtc.acceptAnswer(String(answer.sdp));
       await rtc.waitConnected(this.opts.webrtcConnectTimeoutMs);
       if (this.finished || this.rtc !== rtc) return;
+      this.assertNobodyNeedsPcm();
 
       rtc.onDrop((why) => this.fallBack(why));
       this.retryDelay = RETRY_MIN_MS;
@@ -340,6 +359,12 @@ export class LiveCall extends Emitter<LiveCallEvents> {
     } catch (err) {
       this.fallBack(err instanceof WebRtcSetupError ? err.reason : 'webrtc_error', err as Error);
     }
+  }
+
+  /** Browsers hand out no PCM on WebRTC: a page that relied on it before WebRTC became the default keeps it. */
+  private assertNobodyNeedsPcm(): void {
+    if (!this.transportByDefault || !this.hasListeners('audio')) return;
+    throw new WebRtcSetupError('audio_listener', "on('audio') needs the WebSocket in the browser");
   }
 
   private fallBack(reason: string, cause?: Error): void {

@@ -30,13 +30,20 @@ export interface StreamCallResponse {
 
 export interface CallMediaOptions {
   /**
-   * Where the audio flows. `websocket` (default) is the existing path.
-   * `webrtc` moves only the audio to WebRTC (UDP, Opus with FEC) and keeps the
-   * WebSocket for control; on Node it needs the optional `@roamhq/wrtc` package.
-   * If WebRTC can't be set up, the call stays on the WebSocket (see `fallback`).
+   * Where the audio flows. `webrtc` moves only the audio to WebRTC (UDP, Opus
+   * with FEC) and keeps the WebSocket for control; on Node it needs the optional
+   * `@roamhq/wrtc` package. If WebRTC can't be set up, the call stays on the
+   * WebSocket (see `fallback`).
+   *
+   * Default: `webrtc` in the browser with `audio: 'device'`; `websocket` on Node
+   * and with `audio: 'pcm'`. A page listening to `on('audio')` also stays on the
+   * `websocket`, unless it asks for `webrtc`: browsers give no PCM on WebRTC.
    */
   transport?: CallMediaTransport;
-  /** Stay on the WebSocket when WebRTC fails instead of failing the call. Default true. */
+  /**
+   * Stay on the WebSocket when WebRTC fails instead of failing the call. Default
+   * true; `false` only counts with an explicit `transport: 'webrtc'`.
+   */
   fallback?: boolean;
   /** How long WebRTC may take to connect before falling back. Default 20000 ms. */
   webrtcConnectTimeoutMs?: number;
@@ -73,6 +80,20 @@ export interface CallTransportChange {
   transport: CallMediaTransport;
   /** Why the call is on this transport (set when WebRTC was not used or dropped). */
   reason?: string;
+}
+
+/** How the call's audio travelled so far: read it when the call ends to measure adoption and fallbacks. */
+export interface CallTransportReport {
+  /** What the call set out to use: the `transport` option or its default. */
+  requested: CallMediaTransport;
+  /** Where the audio is, or was when the call ended. */
+  transport: CallMediaTransport;
+  /** The audio went over WebRTC at some point. */
+  webrtcConnected: boolean;
+  /** Times WebRTC could not be used or dropped, leaving the audio on the WebSocket. */
+  fallbacks: number;
+  /** Why, the last time: the same values as the `transport` event's `reason`. */
+  fallbackReason?: string;
 }
 
 export interface CallRecording {

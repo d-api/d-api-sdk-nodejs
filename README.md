@@ -43,9 +43,10 @@ await dapi.messages.sendText({
 ## Live calls (real-time audio)
 
 Place or answer a WhatsApp call, or a live phone call (URA), and talk in real
-time. **WebRTC is the recommended transport**: the audio goes over UDP with Opus
-and FEC, which copes far better with packet loss and jitter. It falls back to the
-WebSocket on its own when WebRTC can't connect, and comes back when it can.
+time. **WebRTC is the default in the browser** (since 1.7.0) and the recommended
+transport on Node: the audio goes over UDP with Opus and FEC, which copes far better
+with packet loss and jitter. It falls back to the WebSocket on its own when WebRTC
+can't connect, and comes back when it can, always on the same call.
 
 ### Browser: microphone and speaker handled for you
 
@@ -58,8 +59,8 @@ const { callId, wsUrl } = await dapi.calls.stream({ sessionId: 'my-session', pho
 
 // the browser
 import { LiveCall } from 'd-api-sdk';
-const call = await LiveCall.connect(callId, wsUrl, { transport: 'webrtc' });
-call.on('event', (e) => console.log(e.type));                // calling, ringing, accepted, ended...
+const call = await LiveCall.connect(callId, wsUrl); // audio over WebRTC, WebSocket as the fallback
+call.on('event', (e) => console.log(e.type));       // calling, ringing, accepted, ended...
 call.on('transport', (t) => console.log('audio via', t.transport, t.reason ?? ''));
 call.mute(true);
 call.hangup();
@@ -68,6 +69,10 @@ call.hangup();
 In the browser the SDK asks for the microphone and plays the other side itself
 (`audio: 'device'`, the browser default). Call `connect()` from a user gesture
 (a click), so the browser lets audio play.
+
+To keep the audio on the WebSocket, as before 1.7.0, pass `{ transport: 'websocket' }`.
+Browsers give no raw audio on WebRTC, so a page that uses `on('audio')` stays on the
+WebSocket by default: add the listener right after `connect()`.
 
 ### Node: raw PCM for bots and AI agents
 
@@ -86,6 +91,24 @@ call.on('ended', (e) => console.log('ended', e.reason));
 Audio sent before the other side answers (`accepted`) is dropped. Without
 `@roamhq/wrtc`, `transport: 'webrtc'` stays on the WebSocket. On Node < 22 (no
 global WebSocket) install `ws` or pass `{ WebSocket }`.
+
+### Which transport the call used
+
+`transport` events tell when the audio moves. `call.transportReport` sums up the call,
+ready for your metrics:
+
+```typescript
+call.on('ended', () => metrics.track('call_transport', call.transportReport));
+// { requested: 'webrtc', transport: 'websocket', webrtcConnected: false, fallbacks: 1, fallbackReason: 'ice_timeout' }
+```
+
+| `reason` / `fallbackReason` | What happened | Retries WebRTC? |
+|---|---|---|
+| `webrtc_disconnected`, `webrtc_failed`, `webrtc_closed` | The network dropped or blocked WebRTC | Yes, every 2 s to 30 s |
+| `ice_timeout`, `signal_timeout`, `gateway_error`, `at_capacity`, `webrtc_error` | WebRTC did not connect this time | Yes |
+| `audio_listener` | The page uses `on('audio')` and did not choose a transport | No |
+| `unavailable`, `invalid_offer` | The server has no WebRTC, or refused the offer | No |
+| `unsupported_runtime`, `missing_dependency` | No WebRTC here: browser without it, `audio: 'pcm'` in the browser, Node without `@roamhq/wrtc` | No |
 
 ### Incoming calls
 
@@ -107,8 +130,8 @@ const call = await dapi.voice.live({ to: '5511999999999' }, { transport: 'webrtc
 
 | Option | Default | |
 |---|---|---|
-| `transport` | `'websocket'` | `'webrtc'` (recommended) moves only the audio to WebRTC; control stays on the WebSocket |
-| `fallback` | `true` | Stay on the WebSocket when WebRTC fails; `false` fails the call instead |
+| `transport` | `'webrtc'` in browsers, `'websocket'` on Node and with `audio: 'pcm'` | `'webrtc'` (recommended) moves only the audio to WebRTC; control stays on the WebSocket |
+| `fallback` | `true` | Stay on the WebSocket when WebRTC fails; `false` fails the call instead (only with an explicit `transport: 'webrtc'`) |
 | `audio` | `'device'` in browsers, `'pcm'` on Node | Who handles the audio: the SDK (mic/speaker) or your code |
 | `webrtcConnectTimeoutMs` | `20000` | Time for WebRTC to connect before falling back (the audio flows on the WebSocket meanwhile) |
 | `resume` | `true` | Reconnect a dropped socket without losing the call |

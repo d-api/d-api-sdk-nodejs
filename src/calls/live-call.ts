@@ -4,6 +4,7 @@ import type {
   CallMediaTransport,
   CallRecording,
   CallTransportChange,
+  CallTransportReport,
 } from '../types/calls';
 import { Emitter } from './emitter';
 import { FRAME_SAMPLES, FrameAssembler, bytesToSamples, samplesToBytes, toSamples } from './pcm';
@@ -36,7 +37,13 @@ const SIGNAL_TIMEOUT_MS = 15000;
 const RETRY_MIN_MS = 2000;
 const RETRY_MAX_MS = 30000;
 // Reasons that won't change during the call: retrying would only repeat them.
-const PERMANENT_FAILURES = new Set(['unavailable', 'missing_dependency', 'unsupported_runtime', 'invalid_offer']);
+const PERMANENT_FAILURES = new Set([
+  'unavailable',
+  'missing_dependency',
+  'unsupported_runtime',
+  'invalid_offer',
+  'audio_listener',
+]);
 // Under the server's 20 s grace for a dropped socket.
 const RECONNECT_BUDGET_MS = 18000;
 const RECONNECT_MAX_DELAY_MS = 2000;
@@ -56,6 +63,11 @@ interface Pending {
 
 function isBrowser(): boolean {
   return !isNode() && typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia);
+}
+
+/** In the browser WebRTC only carries the device's audio, not PCM; on Node it needs an extra package. */
+function defaultTransport(audio: 'device' | 'pcm'): CallMediaTransport {
+  return audio === 'device' && isBrowser() ? 'webrtc' : 'websocket';
 }
 
 function withQuery(url: string, key: string, value: string): string {
@@ -108,8 +120,9 @@ function abandonCall(wsUrl: string, WebSocketImpl: WsCtor): Promise<void> {
 /**
  * A WhatsApp call's real-time audio. The WebSocket always carries the control
  * (events, mute, hangup). The audio rides it too, unless `transport: 'webrtc'`
- * moves it to a WebRTC peer, with the WebSocket as the fallback. The API is the
- * same either way: `on('audio')` to listen, `sendAudio()` to speak.
+ * (the browser's default) moves it to a WebRTC peer, with the WebSocket as the
+ * fallback. On Node the API is the same either way: `on('audio')` to listen,
+ * `sendAudio()` to speak.
  */
 export class LiveCall extends Emitter<LiveCallEvents> {
   private ws: WsLike | null = null;
@@ -123,12 +136,20 @@ export class LiveCall extends Emitter<LiveCallEvents> {
   private statsTimer: ReturnType<typeof setInterval> | undefined;
   /** The caller was already told the call is on the WebSocket and why. */
   private fallbackReported = false;
+  private fallbacks = 0;
+  private fallbackReason: string | undefined;
   private readonly uplink: FrameAssembler;
   private readonly pending = new Map<SignalType, Pending>();
   private ended = false;
+  /** Over for this side (ended, closed here or socket gone): no new peer, retry or report past it. */
+  private finished = false;
+  /** The server was told at least once that the audio is on WebRTC. */
+  private webrtcConnected = false;
   private muted = false;
   private closedByUs = false;
   private droppedAt: number | null = null;
+  /** The caller did not choose a transport. */
+  private readonly transportByDefault: boolean;
   private readonly opts: Required<Pick<CallMediaOptions, 'transport' | 'fallback' | 'webrtcConnectTimeoutMs' | 'resume' | 'audio'>>;
 
   private constructor(
@@ -138,12 +159,15 @@ export class LiveCall extends Emitter<LiveCallEvents> {
     options: CallMediaOptions
   ) {
     super();
+    const audio = options.audio ?? (isBrowser() ? 'device' : 'pcm');
+    this.transportByDefault = options.transport === undefined;
     this.opts = {
-      transport: options.transport ?? 'websocket',
-      fallback: options.fallback ?? true,
+      transport: options.transport ?? defaultTransport(audio),
+      // Who did not ask for WebRTC must not lose the call over it.
+      fallback: this.transportByDefault || (options.fallback ?? true),
       webrtcConnectTimeoutMs: options.webrtcConnectTimeoutMs ?? 20000,
       resume: options.resume ?? true,
-      audio: options.audio ?? (isBrowser() ? 'device' : 'pcm'),
+      audio,
     };
     this.uplink = new FrameAssembler((frame) => this.sendFrame(frame));
   }
@@ -182,6 +206,17 @@ export class LiveCall extends Emitter<LiveCallEvents> {
     return this.media;
   }
 
+  /** How the audio travelled so far. Still there after the call ends. */
+  get transportReport(): CallTransportReport {
+    return {
+      requested: this.opts.transport,
+      transport: this.media,
+      webrtcConnected: this.webrtcConnected,
+      fallbacks: this.fallbacks,
+      ...(this.fallbackReason && { fallbackReason: this.fallbackReason }),
+    };
+  }
+
   /**
    * Send your audio: s16 PCM, 16 kHz, mono, as samples or raw little-endian
    * bytes, in chunks of any size. Feed it at real-time pace.
@@ -212,9 +247,7 @@ export class LiveCall extends Emitter<LiveCallEvents> {
   /** Close the media (ends the call too). */
   close(): void {
     this.closedByUs = true;
-    this.stopRetry();
-    this.teardownRtc();
-    this.closeDevice();
+    this.finish();
     this.ws?.close(1000, 'client_close');
   }
 
@@ -227,7 +260,12 @@ export class LiveCall extends Emitter<LiveCallEvents> {
         opened = true;
         this.ws = ws;
         this.droppedAt = null;
-        if (this.media === 'webrtc') this.sendControl({ type: 'media', transport: 'webrtc' });
+        // Either way: the server resumes the call on the transport it last heard
+        // of, and a fallback told only to the dying socket would leave it mute.
+        if (this.webrtcConnected) {
+          this.sendControl({ type: 'media', transport: this.media });
+          this.sendTransportReport();
+        }
         resolve();
       });
       ws.addEventListener('message', (event: { data: unknown }) => this.onMessage(event.data));
@@ -276,9 +314,7 @@ export class LiveCall extends Emitter<LiveCallEvents> {
     this.emit('event', event);
     if (type === 'ended' || type === 'not_answered') {
       this.ended = true;
-      this.stopRetry();
-      this.teardownRtc();
-      this.closeDevice();
+      this.finish();
       this.emit('ended', event);
     }
   }
@@ -288,10 +324,7 @@ export class LiveCall extends Emitter<LiveCallEvents> {
     this.ws = null;
     const resumable = this.opts.resume && !this.ended && !this.closedByUs && !FINAL_CLOSE_CODES.has(code);
     if (resumable && (await this.reconnect())) return;
-    this.stopRetry();
-    this.teardownRtc();
-    this.closeDevice();
-    this.failPending(new Error('media socket closed'));
+    this.finish();
     this.emit('close', { code, reason });
   }
 
@@ -314,32 +347,45 @@ export class LiveCall extends Emitter<LiveCallEvents> {
   private async upgradeToWebRtc(): Promise<void> {
     try {
       const config = await this.signal('webrtc.config', { type: 'webrtc.config' });
+      this.assertNobodyNeedsPcm();
       const iceServers = (config.iceServers as IceServer[]) ?? [];
       const rtc: WebRtcMedia = this.device
         ? await BrowserWebRtcMedia.create(iceServers, this.device.microphone, this.device.speakerDeviceId)
         : await NodeWebRtcMedia.create(iceServers, (frame) => {
             if (this.media === 'webrtc') this.emit('audio', frame);
           });
+      if (this.finished) {
+        rtc.close();
+        return;
+      }
       this.rtc = rtc;
       const answer = await this.signal('webrtc.answer', { type: 'webrtc.offer', sdp: await rtc.createOffer() });
       await rtc.acceptAnswer(String(answer.sdp));
       await rtc.waitConnected(this.opts.webrtcConnectTimeoutMs);
-      if (this.ended || this.rtc !== rtc) return;
+      if (this.finished || this.rtc !== rtc) return;
+      this.assertNobodyNeedsPcm();
 
       rtc.onDrop((why) => this.fallBack(why));
       this.retryDelay = RETRY_MIN_MS;
       this.fallbackReported = false;
       this.media = 'webrtc';
+      this.webrtcConnected = true;
       this.sendControl({ type: 'media', transport: 'webrtc' });
       this.startStats(rtc);
-      this.emit('transport', { transport: 'webrtc' });
+      this.announceTransport({ transport: 'webrtc' });
     } catch (err) {
       this.fallBack(err instanceof WebRtcSetupError ? err.reason : 'webrtc_error', err as Error);
     }
   }
 
+  /** Browsers hand out no PCM on WebRTC: a page that relied on it before WebRTC became the default keeps it. */
+  private assertNobodyNeedsPcm(): void {
+    if (!this.transportByDefault || !this.hasListeners('audio')) return;
+    throw new WebRtcSetupError('audio_listener', "on('audio') needs the WebSocket in the browser");
+  }
+
   private fallBack(reason: string, cause?: Error): void {
-    if (this.ended) return;
+    if (this.finished) return;
     const wasOnWebRtc = this.media === 'webrtc';
     this.teardownRtc();
     this.media = 'websocket';
@@ -347,7 +393,9 @@ export class LiveCall extends Emitter<LiveCallEvents> {
     // A failed retry while already on the WebSocket changes nothing for the caller.
     if (wasOnWebRtc || !this.fallbackReported) {
       this.fallbackReported = true;
-      this.emit('transport', { transport: 'websocket', reason });
+      this.fallbacks++;
+      this.fallbackReason = reason;
+      this.announceTransport({ transport: 'websocket', reason });
     }
     if (!this.opts.fallback) {
       this.emit('error', cause ?? new Error(`WebRTC unavailable: ${reason}`));
@@ -357,11 +405,21 @@ export class LiveCall extends Emitter<LiveCallEvents> {
     if (!PERMANENT_FAILURES.has(reason)) this.scheduleRetry();
   }
 
+  private announceTransport(change: CallTransportChange): void {
+    this.sendTransportReport();
+    this.emit('transport', change);
+  }
+
+  /** Browser only. Cumulative, so the server keeps the latest. */
+  private sendTransportReport(): void {
+    if (this.device) this.sendControl({ type: 'transport.report', ...this.transportReport });
+  }
+
   /** Try WebRTC again in the background; the call keeps flowing on the WebSocket meanwhile. */
   private scheduleRetry(): void {
     clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => {
-      if (this.ended || this.closedByUs || this.media === 'webrtc') return;
+      if (this.finished || this.media === 'webrtc') return;
       void this.upgradeToWebRtc();
     }, this.retryDelay);
     this.retryDelay = Math.min(this.retryDelay * 2, RETRY_MAX_MS);
@@ -370,6 +428,15 @@ export class LiveCall extends Emitter<LiveCallEvents> {
   /** Device mode: the mic goes out only once the other side answered (as in the doc's flow). */
   private onMicFrame(frame: Int16Array): void {
     if (this.answered && !this.ended) this.sendFrame(frame);
+  }
+
+  /** Let go of the microphone, the peer and whatever was still waiting. */
+  private finish(): void {
+    this.finished = true;
+    this.stopRetry();
+    this.teardownRtc();
+    this.closeDevice();
+    this.failPending(new Error('call finished'));
   }
 
   private closeDevice(): void {

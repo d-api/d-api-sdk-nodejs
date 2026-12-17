@@ -15,13 +15,17 @@ const WS_URL = 'wss://api.test/voip/stream?callId=C1&token=t';
 class Server {
   static sockets: Server[] = [];
   /** What the next sockets answer to `webrtc.config`. */
-  static webrtc: Msg = { type: 'webrtc.config', iceServers: [] };
+  static webrtc: Msg | ((request: Msg) => Msg) = { type: 'webrtc.config', iceServers: [] };
+  /** What the next sockets answer to a `webrtc.offer` with `path: 'direct'`. */
+  static direct: Msg = { type: 'webrtc.answer', path: 'direct', sdp: 'v=0 direct' };
   static get last(): Server {
     return Server.sockets[Server.sockets.length - 1];
   }
   binaryType = 'blob';
   readyState = 0;
   controls: Msg[] = [];
+  /** The control messages exactly as they went on the wire. */
+  raw: string[] = [];
   frames = 0;
   private listeners = new Map<string, Listener[]>();
 
@@ -41,9 +45,13 @@ class Server {
       return;
     }
     const msg = JSON.parse(data) as Msg;
+    this.raw.push(data);
     this.controls.push(msg);
-    if (msg.type === 'webrtc.config') queueMicrotask(() => this.push(Server.webrtc));
-    if (msg.type === 'webrtc.offer') queueMicrotask(() => this.push({ type: 'webrtc.answer', sdp: 'v=0' }));
+    const config = Server.webrtc;
+    if (msg.type === 'webrtc.config') queueMicrotask(() => this.push(typeof config === 'function' ? config(msg) : config));
+    if (msg.type !== 'webrtc.offer') return;
+    const answer = msg.path === 'direct' ? Server.direct : { type: 'webrtc.answer', sdp: 'v=0' };
+    queueMicrotask(() => this.push(answer));
   }
   close(code = 1000, reason = '') {
     if (this.readyState === 3) return;
@@ -66,6 +74,7 @@ class Server {
 
 class FakePeer implements WebRtcMedia {
   closed = 0;
+  timeoutMs: number | undefined;
   private drop: ((reason: string) => void) | null = null;
   constructor(private readonly connecting: Promise<void> = Promise.resolve()) {}
   async createOffer() {
@@ -74,7 +83,8 @@ class FakePeer implements WebRtcMedia {
   async acceptAnswer() {
     if (this.closed) throw new Error('InvalidStateError');
   }
-  waitConnected() {
+  waitConnected(timeoutMs: number) {
+    this.timeoutMs = timeoutMs;
     return this.connecting;
   }
   onDrop(listener: (reason: string) => void) {
@@ -153,6 +163,7 @@ async function connect(options: CallMediaOptions = {}) {
 beforeEach(() => {
   Server.sockets = [];
   Server.webrtc = { type: 'webrtc.config', iceServers: [] };
+  Server.direct = { type: 'webrtc.answer', path: 'direct', sdp: 'v=0 direct' };
   FakeDevice.opened = [];
   spyOn(BrowserDeviceAudio, 'open').mockImplementation(
     async (onMicFrame) => new FakeDevice(onMicFrame) as unknown as BrowserDeviceAudio
@@ -463,6 +474,261 @@ describe('transport report', () => {
     await flush();
     expect(call.transportReport).toMatchObject({ requested: 'webrtc', transport: 'webrtc' });
     expect(Server.last.sent('transport.report')).toEqual([]);
+    call.close();
+  });
+});
+
+/** A peer whose ICE never connects: it gives up when its timeout runs out, like the browser's. */
+class StuckPeer extends FakePeer {
+  waitConnected(timeoutMs: number) {
+    this.timeoutMs = timeoutMs;
+    return new Promise<void>((_, reject) =>
+      setTimeout(() => reject(new WebRtcSetupError('ice_timeout', 'no route')), timeoutMs)
+    );
+  }
+}
+
+class MeasuredPeer extends FakePeer {
+  static readonly SUMMARY = { samplesReceived: 1, packetsLost: 0 };
+  async stats() {
+    return MeasuredPeer.SUMMARY as never;
+  }
+}
+
+/** The backend of D-155: `direct` only to whoever offered it, today's JSON otherwise. */
+const DIRECT_CONFIG = (request: Msg): Msg =>
+  (request.paths as string[] | undefined)?.includes('direct')
+    ? { type: 'webrtc.config', path: 'direct', iceServers: [{ urls: ['turn:turn.test:3478'] }] }
+    : { type: 'webrtc.config', iceServers: [] };
+
+const pathsAsked = () => Server.last.sent('webrtc.config').map((c) => c.paths);
+
+// D-155 §8: without the option the SDK must be the 1.7.0 one on the wire.
+describe('without directMedia (the 1.7.0 wire)', () => {
+  const V170_CONNECT = [
+    '{"type":"webrtc.config"}',
+    '{"type":"webrtc.offer","sdp":"v=0 offer"}',
+    '{"type":"media","transport":"webrtc"}',
+    '{"type":"transport.report","requested":"webrtc","transport":"webrtc","webrtcConnected":true,"fallbacks":0}',
+  ];
+
+  it.each([
+    ['not passed', {}],
+    ['false', { directMedia: false }],
+  ])('sends the same bytes when the option is %s', async (_name, options) => {
+    browserPeers(new FakePeer());
+    const { call } = await connect(options);
+    await flush();
+    call.mute(true);
+    call.hangup();
+    expect(Server.last.raw).toEqual([...V170_CONNECT, '{"type":"mute","muted":true}', '{"type":"hangup"}']);
+    expect(call.transportReport).toEqual({ requested: 'webrtc', transport: 'webrtc', webrtcConnected: true, fallbacks: 0 });
+    call.close();
+  });
+
+  it('ignores a direct answer it did not ask for and takes the gateway as today', async () => {
+    Server.webrtc = { type: 'webrtc.config', path: 'direct', iceServers: [] };
+    const peer = new FakePeer();
+    browserPeers(peer);
+    const { call } = await connect();
+    await flush();
+    expect(Server.last.raw).toEqual(V170_CONNECT);
+    expect(peer.timeoutMs).toBe(20000);
+    call.close();
+  });
+
+  it('sends the same stats, drop and retry messages', async () => {
+    const first = new MeasuredPeer();
+    browserPeers(first, new FakePeer());
+    jest.useFakeTimers();
+    const { call } = await connect();
+    await flush();
+    jest.advanceTimersByTime(5000);
+    await flush();
+    first.loseConnection('webrtc_failed');
+    jest.advanceTimersByTime(2000);
+    await flush();
+    expect(Server.last.raw.slice(V170_CONNECT.length)).toEqual([
+      `{"type":"webrtc.stats","stats":${JSON.stringify(MeasuredPeer.SUMMARY)}}`,
+      '{"type":"media","transport":"websocket"}',
+      '{"type":"transport.report","requested":"webrtc","transport":"websocket","webrtcConnected":true,"fallbacks":1,"fallbackReason":"webrtc_failed"}',
+      '{"type":"webrtc.config"}',
+      '{"type":"webrtc.offer","sdp":"v=0 offer"}',
+      '{"type":"media","transport":"webrtc"}',
+      '{"type":"transport.report","requested":"webrtc","transport":"webrtc","webrtcConnected":true,"fallbacks":1,"fallbackReason":"webrtc_failed"}',
+    ]);
+    call.close();
+  });
+
+  it('sends the same bytes on Node', async () => {
+    asNode();
+    spyOn(NodeWebRtcMedia, 'create').mockResolvedValue(new FakePeer() as unknown as NodeWebRtcMedia);
+    const { call } = await connect({ transport: 'webrtc' });
+    await flush();
+    expect(Server.last.raw).toEqual(V170_CONNECT.slice(0, 3));
+    call.close();
+  });
+});
+
+describe('directMedia', () => {
+  beforeEach(() => {
+    Server.webrtc = DIRECT_CONFIG;
+  });
+
+  it('offers the direct route and tells the server the audio is on it', async () => {
+    const peer = new FakePeer();
+    const create = browserPeers(peer);
+    const { call, changes } = await connect({ directMedia: true });
+    await flush();
+    expect(Server.last.controls.slice(0, 3)).toEqual([
+      { type: 'webrtc.config', paths: ['direct', 'gateway'] },
+      { type: 'webrtc.offer', path: 'direct', sdp: 'v=0 offer' },
+      { type: 'media', transport: 'direct' },
+    ]);
+    expect(create.mock.calls[0][0]).toEqual([{ urls: ['turn:turn.test:3478'] }]);
+    expect(peer.timeoutMs).toBe(2000);
+    expect(call.transport).toBe('webrtc');
+    expect(changes).toEqual([{ transport: 'webrtc' }]);
+    const report = { requested: 'webrtc', transport: 'webrtc', webrtcConnected: true, fallbacks: 0, path: 'direct' };
+    expect(call.transportReport).toEqual(report as never);
+    expect(Server.last.sent('transport.report')).toEqual([{ type: 'transport.report', ...report }]);
+    call.close();
+  });
+
+  it('takes its connect timeout from directConnectTimeoutMs', async () => {
+    const peer = new FakePeer();
+    browserPeers(peer);
+    const { call } = await connect({ directMedia: true, directConnectTimeoutMs: 3500 });
+    await flush();
+    expect(peer.timeoutMs).toBe(3500);
+    call.close();
+  });
+
+  it('tags the stats with the route', async () => {
+    browserPeers(new MeasuredPeer());
+    jest.useFakeTimers();
+    const { call } = await connect({ directMedia: true });
+    await flush();
+    jest.advanceTimersByTime(5000);
+    await flush();
+    expect(Server.last.sent('webrtc.stats')).toEqual([
+      { type: 'webrtc.stats', stats: MeasuredPeer.SUMMARY, path: 'direct' },
+    ]);
+    call.close();
+  });
+
+  it.each(['direct_unavailable', 'direct_timeout', 'direct_error', 'invalid_offer'])(
+    'moves to the gateway at once on %s',
+    async (code) => {
+      Server.direct = { type: 'webrtc.error', path: 'direct', code };
+      const gateway = new FakePeer();
+      browserPeers(new FakePeer(), gateway);
+      const { call, changes } = await connect({ directMedia: true });
+      await flush();
+      expect(Server.last.controls.slice(0, 5)).toEqual([
+        { type: 'webrtc.config', paths: ['direct', 'gateway'] },
+        { type: 'webrtc.offer', path: 'direct', sdp: 'v=0 offer' },
+        { type: 'webrtc.config', paths: ['gateway'] },
+        { type: 'webrtc.offer', sdp: 'v=0 offer' },
+        { type: 'media', transport: 'webrtc' },
+      ]);
+      expect(gateway.timeoutMs).toBe(20000);
+      expect(changes).toEqual([{ transport: 'webrtc' }]);
+      expect(call.transportReport).toMatchObject({ transport: 'webrtc', fallbacks: 0, path: 'gateway' });
+      call.close();
+    }
+  );
+
+  it('moves to the gateway when ICE does not connect in 2 s', async () => {
+    const direct = new StuckPeer();
+    browserPeers(direct, new FakePeer());
+    jest.useFakeTimers();
+    const { call } = await connect({ directMedia: true });
+    await flush();
+    jest.advanceTimersByTime(1999);
+    await flush();
+    expect(pathsAsked()).toEqual([['direct', 'gateway']]);
+    jest.advanceTimersByTime(1);
+    await flush();
+    expect(direct.closed).toBe(1);
+    expect(pathsAsked()).toEqual([['direct', 'gateway'], ['gateway']]);
+    expect(Server.last.sent('media')).toEqual([{ type: 'media', transport: 'webrtc' }]);
+    call.close();
+  });
+
+  it('keeps the audio on the WebSocket while the direct route negotiates', async () => {
+    const { peer } = pendingPeer();
+    browserPeers(peer);
+    const { call } = await connect({ directMedia: true });
+    await flush();
+    Server.last.push({ type: 'accepted' });
+    FakeDevice.opened[0].speak(new Int16Array(FRAME_SAMPLES));
+    expect(call.transport).toBe('websocket');
+    expect(Server.last.frames).toBe(1);
+    call.close();
+  });
+
+  it('falls back to the WebSocket and goes to the gateway at once when the direct peer drops', async () => {
+    const direct = new FakePeer();
+    browserPeers(direct, new FakePeer());
+    const { call, changes } = await connect({ directMedia: true });
+    await flush();
+    direct.loseConnection('webrtc_disconnected');
+    expect(Server.last.sent('media').map((m) => m.transport)).toEqual(['direct', 'websocket']);
+    await flush();
+    expect(pathsAsked()).toEqual([['direct', 'gateway'], ['gateway']]);
+    expect(Server.last.sent('media').map((m) => m.transport)).toEqual(['direct', 'websocket', 'webrtc']);
+    expect(changes).toEqual([
+      { transport: 'webrtc' },
+      { transport: 'websocket', reason: 'webrtc_disconnected' },
+      { transport: 'webrtc' },
+    ]);
+    expect(call.transportReport).toMatchObject({ fallbacks: 1, fallbackReason: 'webrtc_disconnected', path: 'gateway' });
+    call.close();
+  });
+
+  it('never offers the direct route again on the same call', async () => {
+    Server.direct = { type: 'webrtc.error', path: 'direct', code: 'direct_unavailable' };
+    browserPeers(new FakePeer(), new FakePeer(Promise.reject(new WebRtcSetupError('ice_timeout', 'no route'))));
+    jest.useFakeTimers();
+    const { call, changes } = await connect({ directMedia: true });
+    await flush();
+    expect(changes).toEqual([{ transport: 'websocket', reason: 'ice_timeout' }]);
+    for (const backoff of [2000, 4000]) {
+      jest.advanceTimersByTime(backoff);
+      await flush();
+    }
+    expect(pathsAsked()).toEqual([['direct', 'gateway'], ['gateway'], ['gateway'], ['gateway']]);
+    expect(Server.last.sent('webrtc.offer').filter((o) => o.path === 'direct')).toHaveLength(1);
+    call.close();
+  });
+
+  it('follows the gateway as today when the server does not offer the direct route', async () => {
+    Server.webrtc = { type: 'webrtc.config', iceServers: [] };
+    const peer = new FakePeer();
+    browserPeers(peer);
+    const { call } = await connect({ directMedia: true });
+    await flush();
+    expect(Server.last.controls.slice(0, 3)).toEqual([
+      { type: 'webrtc.config', paths: ['direct', 'gateway'] },
+      { type: 'webrtc.offer', sdp: 'v=0 offer' },
+      { type: 'media', transport: 'webrtc' },
+    ]);
+    expect(peer.timeoutMs).toBe(20000);
+    expect(call.transportReport).toMatchObject({ path: 'gateway' });
+    call.close();
+  });
+
+  it('tells a reconnected socket the audio is on the direct route', async () => {
+    browserPeers(new FakePeer());
+    const { call } = await connect({ directMedia: true });
+    await flush();
+    jest.useFakeTimers();
+    Server.last.close(1006);
+    jest.advanceTimersByTime(250);
+    await flush();
+    expect(Server.sockets).toHaveLength(2);
+    expect(Server.last.sent('media')).toEqual([{ type: 'media', transport: 'direct' }]);
     call.close();
   });
 });

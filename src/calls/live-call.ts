@@ -1,6 +1,7 @@
 import type {
   CallEvent,
   CallMediaOptions,
+  CallMediaPath,
   CallMediaTransport,
   CallRecording,
   CallTransportChange,
@@ -53,6 +54,8 @@ const FINAL_CLOSE_CODES = new Set([1000, 1008]);
 const ABANDON_TIMEOUT_MS = 5000;
 // Cumulative, so the server keeps only the latest; the last one before hangup is at most this old.
 const STATS_INTERVAL_MS = 5000;
+// The worker answers with its TURN relay already allocated: 2 s cover the checks and DTLS (D-155 §3.3).
+const DIRECT_CONNECT_TIMEOUT_MS = 2000;
 
 type SignalType = 'webrtc.config' | 'webrtc.answer';
 interface Pending {
@@ -145,12 +148,21 @@ export class LiveCall extends Emitter<LiveCallEvents> {
   private finished = false;
   /** The server was told at least once that the audio is on WebRTC. */
   private webrtcConnected = false;
+  /** Route of the last WebRTC connection; only reported with `directMedia`. */
+  private path: CallMediaPath | undefined;
+  /** The direct route failed once: this call never offers it again (D-155 §3.3). */
+  private directFailed = false;
   private muted = false;
   private closedByUs = false;
   private droppedAt: number | null = null;
   /** The caller did not choose a transport. */
   private readonly transportByDefault: boolean;
-  private readonly opts: Required<Pick<CallMediaOptions, 'transport' | 'fallback' | 'webrtcConnectTimeoutMs' | 'resume' | 'audio'>>;
+  private readonly opts: Required<
+    Pick<
+      CallMediaOptions,
+      'transport' | 'fallback' | 'webrtcConnectTimeoutMs' | 'resume' | 'audio' | 'directMedia' | 'directConnectTimeoutMs'
+    >
+  >;
 
   private constructor(
     readonly callId: string,
@@ -168,6 +180,8 @@ export class LiveCall extends Emitter<LiveCallEvents> {
       webrtcConnectTimeoutMs: options.webrtcConnectTimeoutMs ?? 20000,
       resume: options.resume ?? true,
       audio,
+      directMedia: options.directMedia ?? false,
+      directConnectTimeoutMs: options.directConnectTimeoutMs ?? DIRECT_CONNECT_TIMEOUT_MS,
     };
     this.uplink = new FrameAssembler((frame) => this.sendFrame(frame));
   }
@@ -214,6 +228,7 @@ export class LiveCall extends Emitter<LiveCallEvents> {
       webrtcConnected: this.webrtcConnected,
       fallbacks: this.fallbacks,
       ...(this.fallbackReason && { fallbackReason: this.fallbackReason }),
+      ...(this.opts.directMedia && this.path && { path: this.path }),
     };
   }
 
@@ -263,7 +278,7 @@ export class LiveCall extends Emitter<LiveCallEvents> {
         // Either way: the server resumes the call on the transport it last heard
         // of, and a fallback told only to the dying socket would leave it mute.
         if (this.webrtcConnected) {
-          this.sendControl({ type: 'media', transport: this.media });
+          this.sendControl({ type: 'media', transport: this.wireTransport() });
           this.sendTransportReport();
         }
         resolve();
@@ -346,36 +361,97 @@ export class LiveCall extends Emitter<LiveCallEvents> {
 
   private async upgradeToWebRtc(): Promise<void> {
     try {
-      const config = await this.signal('webrtc.config', { type: 'webrtc.config' });
-      this.assertNobodyNeedsPcm();
-      const iceServers = (config.iceServers as IceServer[]) ?? [];
-      const rtc: WebRtcMedia = this.device
-        ? await BrowserWebRtcMedia.create(iceServers, this.device.microphone, this.device.speakerDeviceId)
-        : await NodeWebRtcMedia.create(iceServers, (frame) => {
-            if (this.media === 'webrtc') this.emit('audio', frame);
-          });
-      if (this.finished) {
-        rtc.close();
-        return;
+      let config = await this.signal('webrtc.config', this.configRequest());
+      if (this.offersDirect(config)) {
+        if ((await this.tryDirect(config)) || this.finished) return;
+        // Straight to the gateway, no backoff: the audio is on the WebSocket meanwhile.
+        config = await this.signal('webrtc.config', this.configRequest());
       }
-      this.rtc = rtc;
-      const answer = await this.signal('webrtc.answer', { type: 'webrtc.offer', sdp: await rtc.createOffer() });
-      await rtc.acceptAnswer(String(answer.sdp));
-      await rtc.waitConnected(this.opts.webrtcConnectTimeoutMs);
-      if (this.finished || this.rtc !== rtc) return;
-      this.assertNobodyNeedsPcm();
-
-      rtc.onDrop((why) => this.fallBack(why));
-      this.retryDelay = RETRY_MIN_MS;
-      this.fallbackReported = false;
-      this.media = 'webrtc';
-      this.webrtcConnected = true;
-      this.sendControl({ type: 'media', transport: 'webrtc' });
-      this.startStats(rtc);
-      this.announceTransport({ transport: 'webrtc' });
+      await this.connectPeer(config, 'gateway', this.opts.webrtcConnectTimeoutMs);
     } catch (err) {
       this.fallBack(err instanceof WebRtcSetupError ? err.reason : 'webrtc_error', err as Error);
     }
+  }
+
+  /** Without `directMedia` it is the 1.7.0 request, byte for byte. */
+  private configRequest(): Record<string, unknown> {
+    if (!this.opts.directMedia) return { type: 'webrtc.config' };
+    return { type: 'webrtc.config', paths: this.directFailed ? ['gateway'] : ['direct', 'gateway'] };
+  }
+
+  /** Only what was asked for: a direct answer to a call that did not offer it is ignored. */
+  private offersDirect(config: Record<string, unknown>): boolean {
+    return config.path === 'direct' && this.opts.directMedia && !this.directFailed;
+  }
+
+  /** Any failure of the direct route sends the call to the gateway, for good. */
+  private async tryDirect(config: Record<string, unknown>): Promise<boolean> {
+    try {
+      await this.connectPeer(config, 'direct', this.opts.directConnectTimeoutMs);
+      return true;
+    } catch (err) {
+      // Not the route's fault: the gateway would refuse it the same way.
+      if (err instanceof WebRtcSetupError && err.reason === 'audio_listener') throw err;
+      this.directFailed = true;
+      this.teardownRtc();
+      return false;
+    }
+  }
+
+  private async connectPeer(config: Record<string, unknown>, path: CallMediaPath, timeoutMs: number): Promise<void> {
+    this.assertNobodyNeedsPcm();
+    const rtc = await this.createPeer((config.iceServers as IceServer[]) ?? []);
+    if (this.finished) {
+      rtc.close();
+      return;
+    }
+    this.rtc = rtc;
+    const answer = await this.signal('webrtc.answer', this.offerRequest(path, await rtc.createOffer()));
+    await rtc.acceptAnswer(String(answer.sdp));
+    await rtc.waitConnected(timeoutMs);
+    if (this.finished || this.rtc !== rtc) return;
+    this.assertNobodyNeedsPcm();
+
+    rtc.onDrop((why) => this.onPeerDrop(path, why));
+    this.retryDelay = RETRY_MIN_MS;
+    this.fallbackReported = false;
+    this.media = 'webrtc';
+    this.path = path;
+    this.webrtcConnected = true;
+    this.sendControl({ type: 'media', transport: this.wireTransport() });
+    this.startStats(rtc);
+    this.announceTransport({ transport: 'webrtc' });
+  }
+
+  private createPeer(iceServers: IceServer[]): Promise<WebRtcMedia> {
+    if (this.device) return BrowserWebRtcMedia.create(iceServers, this.device.microphone, this.device.speakerDeviceId);
+    return NodeWebRtcMedia.create(iceServers, (frame) => {
+      if (this.media === 'webrtc') this.emit('audio', frame);
+    });
+  }
+
+  /** No `path` on the gateway's offer: the 1.7.0 message. */
+  private offerRequest(path: CallMediaPath, sdp: string): Record<string, unknown> {
+    if (path === 'direct') return { type: 'webrtc.offer', path, sdp };
+    return { type: 'webrtc.offer', sdp };
+  }
+
+  /** What the server is told carries the audio: `direct` only ever for a direct connection. */
+  private wireTransport(): string {
+    return this.media === 'webrtc' && this.path === 'direct' ? 'direct' : this.media;
+  }
+
+  private onPeerDrop(path: CallMediaPath, reason: string): void {
+    if (path === 'gateway') {
+      this.fallBack(reason);
+      return;
+    }
+    this.directFailed = true;
+    this.fallBack(reason);
+    if (this.finished) return;
+    // The direct peer dropped: on to the gateway now, not after the retry backoff.
+    this.stopRetry();
+    void this.upgradeToWebRtc();
   }
 
   /** Browsers hand out no PCM on WebRTC: a page that relied on it before WebRTC became the default keeps it. */
@@ -458,7 +534,11 @@ export class LiveCall extends Emitter<LiveCallEvents> {
   private async reportStats(rtc: WebRtcMedia): Promise<void> {
     const stats = await rtc.stats?.().catch(() => null);
     if (!stats || this.rtc !== rtc || this.media !== 'webrtc') return;
-    this.sendControl({ type: 'webrtc.stats', stats });
+    if (!this.opts.directMedia) {
+      this.sendControl({ type: 'webrtc.stats', stats });
+      return;
+    }
+    this.sendControl({ type: 'webrtc.stats', stats, path: this.path });
   }
 
   private teardownRtc(): void {

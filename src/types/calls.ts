@@ -3,6 +3,9 @@
 
 export type CallMediaTransport = 'websocket' | 'webrtc';
 
+/** Which WebRTC route carries the audio: straight to the media worker (`direct`) or the WebRTC gateway. */
+export type CallMediaPath = 'direct' | 'gateway';
+
 export interface StreamCallOptions {
   sessionId: string;
   /** Destination number (DDI + DDD + number). */
@@ -47,6 +50,16 @@ export interface CallMediaOptions {
   fallback?: boolean;
   /** How long WebRTC may take to connect before falling back. Default 20000 ms. */
   webrtcConnectTimeoutMs?: number;
+  /**
+   * Experimental: offer the server the direct media route (browser ⇄ TURN ⇄
+   * media worker) before the WebRTC gateway. The server only takes it for
+   * sessions it enabled; otherwise the call follows the gateway as without this
+   * option. If the direct route fails, the call moves to the gateway at once and
+   * never tries the direct route again. Default false.
+   */
+  directMedia?: boolean;
+  /** With `directMedia`: how long the direct route may take to connect before moving to the gateway. Default 2000 ms. */
+  directConnectTimeoutMs?: number;
   /** Reconnect-friendly socket: a dropped socket parks the call for a few seconds. Default true. */
   resume?: boolean;
   /** WebSocket implementation for runtimes without a global one (Node < 22): pass `ws`. */
@@ -94,6 +107,8 @@ export interface CallTransportReport {
   fallbacks: number;
   /** Why, the last time: the same values as the `transport` event's `reason`. */
   fallbackReason?: string;
+  /** With `directMedia`: the WebRTC route of the last connection (`direct` or `gateway`). */
+  path?: CallMediaPath;
 }
 
 export interface CallRecording {

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Experimental `directMedia` option (default `false`): live calls offer the server the
+  direct media route (browser ⇄ TURN ⇄ media worker) before the WebRTC gateway, with
+  `directConnectTimeoutMs` (default 2000 ms). A failed direct route moves the call to the
+  gateway at once and is not tried again. `transportReport.path` and `webrtc.stats` tell
+  which route connected. Without the option, nothing changes.
+
 ## 1.7.0 (2026-12-07)
 
 ### Changed

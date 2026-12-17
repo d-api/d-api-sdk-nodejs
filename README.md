@@ -134,6 +134,8 @@ const call = await dapi.voice.live({ to: '5511999999999' }, { transport: 'webrtc
 | `fallback` | `true` | Stay on the WebSocket when WebRTC fails; `false` fails the call instead (only with an explicit `transport: 'webrtc'`) |
 | `audio` | `'device'` in browsers, `'pcm'` on Node | Who handles the audio: the SDK (mic/speaker) or your code |
 | `webrtcConnectTimeoutMs` | `20000` | Time for WebRTC to connect before falling back (the audio flows on the WebSocket meanwhile) |
+| `directMedia` | `false` | Experimental: offer the direct route (browser ⇄ TURN ⇄ media worker) before the WebRTC gateway. Only sessions enabled on the server take it; if it fails, the call moves to the gateway at once and never tries it again. `transportReport.path` says which route connected |
+| `directConnectTimeoutMs` | `2000` | With `directMedia`: time for the direct route to connect before moving to the gateway |
 | `resume` | `true` | Reconnect a dropped socket without losing the call |
 | `microphoneDeviceId` / `speakerDeviceId` | system default | Browser: which microphone and speaker to use (`deviceId` from `enumerateDevices`) |
 | `workletUrl` | built-in (`blob:`) | Browser: URL of the audio worklet, for strict CSPs such as Chrome extensions |
